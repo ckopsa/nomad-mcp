@@ -30,7 +30,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from . import execws, history, registry
+from . import execws, history, registry, traefik
 from .nomad import NomadError
 
 
@@ -201,7 +201,7 @@ def _try(client, path, params=None, notes=None, label=None):
 def log_call(name, args, refused=None):
     """Writes one short line for the call to the standard error."""
     fields = ["tool=%s" % name]
-    for key in ("namespace", "job", "alloc", "node", "eval", "name", "prefix"):
+    for key in ("namespace", "job", "alloc", "node", "eval", "name", "prefix", "host"):
         value = args.get(key)
         if isinstance(value, str) and value:
             fields.append("%s=%s" % (key, value[:60]))
@@ -1366,6 +1366,178 @@ def service(client, args):
     return {"service": name, "registrations": rows, "tags": tags or []}
 
 
+# ---------------------------------------------------------------- traefik
+
+TRAEFIK_CAP = 32 * 1024
+TRAEFIK_DEPTH = 3
+
+
+def _alloc_ports(alloc):
+    """(ip, port, label) of each port an allocation holds."""
+    resources = alloc.get("AllocatedResources") or {}
+    shared = resources.get("Shared") or {}
+    for port in shared.get("Ports") or []:
+        yield port.get("HostIP"), port.get("Value"), port.get("Label")
+    networks = list(shared.get("Networks") or [])
+    for task in (resources.get("Tasks") or {}).values():
+        networks.extend((task or {}).get("Networks") or [])
+    for network in networks:
+        for port in (network.get("ReservedPorts") or []) + (network.get("DynamicPorts") or []):
+            yield network.get("IP"), port.get("Value"), port.get("Label")
+
+
+def _traefik_read(client):
+    base = (os.environ.get("NOMAD_MCP_TRAEFIK_URL") or "").strip()
+    if not base:
+        raise Refusal("traefik_unreachable", reason="NOMAD_MCP_TRAEFIK_URL is unset: Traefik's API has no address")
+    try:
+        return base, traefik.fetch(base, "/api/http/routers"), traefik.fetch(base, "/api/http/services")
+    except traefik.TraefikError as exc:
+        raise Refusal("traefik", reason=exc.reason, url=exc.url, status=exc.status)
+
+
+def _holders(client, notes):
+    """host:port -> the running allocations that hold it, in every namespace."""
+    index = {}
+    allocs = _try(client, "/v1/allocations", {"resources": "true", "namespace": "*"}, notes, "allocations")
+    for alloc in allocs or []:
+        if alloc.get("ClientStatus") != "running":
+            continue
+        row = {"job": alloc.get("JobID"), "alloc": short(alloc.get("ID")),
+               "node": alloc.get("NodeName") or short(alloc.get("NodeID")),
+               "namespace": alloc.get("Namespace")}
+        for ip, port, _ in _alloc_ports(alloc):
+            if ip and port and row not in index.get("%s:%s" % (ip, port), []):
+                index.setdefault("%s:%s" % (ip, port), []).append(row)
+    return index
+
+
+def _errors(item):
+    return [clip(e) for e in (item.get("error") or [])][:5]
+
+
+def _service_view(name, services, holders, depth=0):
+    item = services.get(name)
+    if item is None:
+        return {"name": name, "missing": "Traefik lists no service of this name"}
+    view = {"name": name, "provider": item.get("provider"), "status": item.get("status")}
+    if item.get("error"):
+        view["errors"] = _errors(item)
+    members = []
+    if "loadBalancer" in item:
+        balancer = item.get("loadBalancer") or {}
+        health = item.get("serverStatus") or {}
+        view["kind"] = "loadBalancer"
+        view["servers"] = []
+        for server in balancer.get("servers") or []:
+            url = server.get("url") or server.get("address")
+            view["servers"].append({
+                "url": url, "health": health.get(url, "unknown"),
+                "held_by": holders.get(traefik.address(url)) or "no allocation holds this address"})
+        if balancer.get("sticky"):
+            view["sticky"] = traefik.sticky(balancer["sticky"])
+        if balancer.get("healthCheck"):
+            view["health_check"] = traefik.health_check(balancer["healthCheck"])
+    elif "weighted" in item:
+        weighted = item.get("weighted") or {}
+        view["kind"] = "weighted"
+        members = [(m.get("name"), {"weight": m.get("weight")}) for m in weighted.get("services") or []]
+        if weighted.get("sticky"):
+            view["sticky"] = traefik.sticky(weighted["sticky"])
+    elif "mirroring" in item:
+        mirroring = item.get("mirroring") or {}
+        view["kind"] = "mirroring"
+        members = [(mirroring.get("service"), {"role": "main"})] + [
+            (m.get("name"), {"role": "mirror", "percent": m.get("percent")})
+            for m in mirroring.get("mirrors") or []]
+    elif "failover" in item:
+        failover = item.get("failover") or {}
+        view["kind"] = "failover"
+        members = [(failover.get("service"), {"role": "main"}), (failover.get("fallback"), {"role": "fallback"})]
+        if failover.get("healthCheck") is not None:
+            view["health_check"] = traefik.health_check(failover["healthCheck"])
+    else:
+        view["kind"] = item.get("type") or "unknown"
+    if members:
+        view["members"] = []
+        for member, extra in members:
+            if not member:
+                continue
+            member = traefik.qualify(member, item.get("provider"))
+            if depth + 1 >= TRAEFIK_DEPTH:
+                row = {"name": member, "cut": "nested too deep to follow"}
+            else:
+                row = _service_view(member, services, holders, depth + 1)
+            row.update(extra)
+            view["members"].append(row)
+    return view
+
+
+def _fit(answer, key):
+    """Drops items of answer[key] from the end until the answer is at most 32 KB."""
+    cut = 0
+    while len(json.dumps(answer, default=str)) > TRAEFIK_CAP and answer.get(key):
+        answer[key].pop()
+        cut += 1
+    if cut:
+        answer["truncated"] = True
+        answer["cut"] = "%s %s left out to keep the answer under 32 KB" % (cut, key)
+    return answer
+
+
+def traefik_host(client, args):
+    host = _text(args, "host", required=True).lower()
+    _, routers, services = _traefik_read(client)
+    matched = sorted((r for r in routers if host in traefik.hosts_of(r.get("rule"))),
+                     key=lambda r: r.get("name") or "")
+    if not matched:
+        return {"host": host, "routers": [],
+                "note": "No Traefik router has a rule that names this host."}
+    notes = []
+    holders = _holders(client, notes)
+    by_name = {s.get("name"): s for s in services}
+    rows = []
+    for router in matched:
+        row = {"name": router.get("name"), "rule": clip(router.get("rule")),
+               "entry_points": router.get("entryPoints") or [],
+               "middlewares": router.get("middlewares") or [],
+               "provider": router.get("provider"), "status": router.get("status"),
+               "priority": router.get("priority"), "tls": bool(router.get("tls"))}
+        if router.get("error"):
+            row["errors"] = _errors(router)
+        row["service"] = _service_view(traefik.qualify(router.get("service"), router.get("provider")),
+                                       by_name, holders)
+        rows.append(row)
+    answer = {"host": host, "routers": rows, "count": len(rows)}
+    if notes:
+        answer["unreadable"] = notes
+    return _fit(answer, "routers")
+
+
+def traefik_overview(client, args):
+    base, routers, services = _traefik_read(client)
+
+    def counts(items):
+        out = {}
+        for item in items:
+            provider = out.setdefault(item.get("provider") or "unknown", {})
+            status = item.get("status") or "unknown"
+            provider[status] = provider.get(status, 0) + 1
+        return out
+
+    problems = []
+    for kind, items in (("router", routers), ("service", services)):
+        for item in items:
+            if item.get("error") or item.get("status") not in (None, "enabled"):
+                problems.append({"kind": kind, "name": item.get("name"), "provider": item.get("provider"),
+                                 "status": item.get("status"), "messages": _errors(item)})
+    answer = {"traefik": base,
+              "routers": {"total": len(routers), "by_provider": counts(routers)},
+              "services": {"total": len(services), "by_provider": counts(services)},
+              "problems": problems}
+    return _fit(answer, "problems")
+
+
 def list_variables(client, args):
     prefix = _text(args, "prefix")
     limit = _int(args, "limit", 200, 1, CEILING_LIST)
@@ -2087,6 +2259,30 @@ TOOL_SPECS = [
         "function": service,
         "description": "One service's registrations: address and port, node, allocation, job, and tags.",
         "schema": _schema({"name": {"type": "string", "description": "The service name."}}, ["name"]),
+    },
+    {
+        "name": "traefik_host",
+        "function": traefik_host,
+        "description": (
+            "Traefik's live route for one host name, from Traefik's API: each router whose "
+            "Host() rule names it (name, rule, entry points, middleware names, provider, status) "
+            "and its service: the kind (loadBalancer, weighted, mirroring, failover), each server "
+            "url with its health, the sticky settings and the health check, and for weighted, "
+            "mirroring or failover the member services with theirs. Beside each server url, the "
+            "Nomad job, allocation and node that hold that address, or that none does. Use it "
+            "to see which servers answer for a host. Never header values or middleware settings."
+        ),
+        "schema": _schema({"host": {"type": "string", "description": (
+            "The host name, for example work.kopsa.info.")}}, ["host"]),
+    },
+    {
+        "name": "traefik_overview",
+        "function": traefik_overview,
+        "description": (
+            "Traefik's routers and services counted by provider and status, and each router "
+            "or service Traefik reports with an error or a warning, with its messages."
+        ),
+        "schema": _schema(),
     },
     {
         "name": "list_variables",

@@ -46,6 +46,7 @@ The same environment the `nomad` CLI reads:
 | `NOMAD_MCP_EXEC_JOBS` | the jobs `alloc_exec` may reach, comma-separated; empty or unset refuses every call |
 | `NOMAD_MCP_HISTORY` | the sqlite file `alloc_history` keeps its ends in; unset, `$NOMAD_ALLOC_DIR/data/alloc-history.sqlite` inside a task (it outlives a restart of the task), else memory |
 | `NOMAD_MCP_RESTART_JOBS` | the jobs `job_restart` may restart, comma-separated `namespace/job` entries (e.g. `doors/clone-mcp`), used only when the variable `nomad/jobs/nomad-mcp/restart_jobs` is missing or unreadable (see `restart_allowlist`); empty or unset then refuses every call |
+| `NOMAD_MCP_TRAEFIK_URL` | Traefik's API (e.g. `http://192.168.1.40:8080`) for `traefik_host` and `traefik_overview`; unset, both refuse (`traefik_unreachable`) |
 | `NOMAD_MCP_VAR_PUT_PATHS` | the variables `var_put` may write, comma-separated `namespace/path` entries (e.g. `default/nomad/jobs/waymark-bench`), used only when the variable `nomad/jobs/nomad-mcp/var_put_paths` is missing or unreadable; empty or unset then refuses every call |
 
 In production the server runs as a Nomad task and talks to the **Task API**:
@@ -86,6 +87,8 @@ each job's namespace.
 | `list_nodes`, `node_status` | Nodes; one node's attributes, driver and CSI health, capacity against allocations, drain, events. |
 | `node_host` | One node's host from its client's stats: each disk's device, mountpoint, size, use and inode use, the alloc dir's disk, memory and uptime; the client's GC thresholds and `gc_max_allocs` (from node meta of the same name, else Nomad's defaults, named as such: no API carries a client's agent config); the allocations it holds, running and terminal; and `gc_pressure`, what makes the client collect dead allocations, logs included, at once. A client the servers cannot reach is named under `unreadable`. |
 | `list_services`, `service` | Nomad native services (with Traefik `Host()` rules); one service's registrations. |
+| `traefik_host` | Traefik's live route for one host (`host`, e.g. `work.kopsa.info`), read from Traefik's API (`GET /api/http/routers`, `/api/http/services`) where the bluegreen switchboard reads it: each router whose `Host()` rule names it (name, rule, entry points, middleware names, provider, status) and its service: the kind (`loadBalancer`, `weighted`, `mirroring`, `failover`), each server url with its health (`serverStatus`), sticky settings and health check, and the member services of a weighted, mirroring or failover one with theirs. Beside each server url, `held_by`: the Nomad job, allocation and node whose running allocation holds that address and port, or "no allocation holds this address". A host no router names answers `routers: []` with a note. No header value, basic-auth user, TLS setting or middleware setting is answered: middlewares are named only. At most 32 KB, with `truncated` when cut. |
+| `traefik_overview` | Traefik's routers and services counted by provider and status, and each one Traefik reports with an error or a warning, with its messages. At most 32 KB, with `truncated` when cut. |
 | `list_variables` | Variable paths and modify times. **Never values.** |
 | `list_deployments`, `evaluation` | Deployments (active by default); one evaluation's placement failures in words. |
 
@@ -118,6 +121,7 @@ Every endpoint the server reads, and the capability it needs:
 | `/v1/var/nomad/jobs/nomad-mcp/restart_jobs` (`default`) | job_restart, restart_allowlist | namespace `variables` path `read`, on that path alone |
 | `/v1/nodes`, `/v1/node/:id`, `/v1/node/:id/allocations` | overview, nodes, node_status, node_host, service | `node` read |
 | `/v1/client/stats` | node_host | `node` read |
+| `/v1/allocations?resources=true&namespace=*` | traefik_host | namespace `read-job` |
 | `/v1/plugins?type=csi` | overview | `plugin` read |
 | `/v1/client/allocation/:id/exec` (websocket) | alloc_exec | namespace `alloc-exec` |
 | `/v1/allocation/:id/stop` (POST) | job_restart, alloc_stop | namespace `alloc-lifecycle` |

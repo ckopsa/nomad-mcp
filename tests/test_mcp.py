@@ -71,6 +71,7 @@ class TestHttp(TransportCase):
         self.assertEqual(sorted(t["name"] for t in listed), sorted([
             "cluster_overview", "list_jobs", "job_status", "job_versions", "alloc_status",
             "alloc_logs", "alloc_history", "alloc_stats", "list_nodes", "node_status", "node_host", "list_services", "service",
+            "traefik_host", "traefik_overview",
             "list_variables", "list_deployments", "evaluation", "alloc_exec", "job_restart",
             "job_revert", "restart_allowlist", "var_put", "alloc_stop", "job_stop"]))
         for tool in listed:
